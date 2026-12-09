@@ -38,8 +38,10 @@ import (
 	"github.com/kluster-manager/cluster-gateway/pkg/util/singleton"
 
 	"github.com/pkg/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	apiproxy "k8s.io/apimachinery/pkg/util/proxy"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -261,7 +263,14 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 		return
 	}
 	if p.impersonate || utilfeature.DefaultFeatureGate.Enabled(featuregates.ClientIdentityPenetration) {
-		cfg.Impersonate = p.getImpersonationConfig(request)
+		imp, err := p.getImpersonationConfig(request)
+		if err != nil {
+			// The responder writes the error past writer: record the status for finishFunc.
+			writer.statusCode = http.StatusForbidden
+			p.responder.Error(apierrors.NewForbidden(schema.GroupResource{Group: config.MetaApiGroupName, Resource: "clustergateways/proxy"}, cluster.Name, err))
+			return
+		}
+		cfg.Impersonate = imp
 	}
 
 	rt, err := restclient.TransportFor(cfg)
@@ -343,7 +352,14 @@ func (e ErrorResponderFunc) Error(w http.ResponseWriter, req *http.Request, err 
 	e(w, req, err)
 }
 
-func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.ImpersonationConfig {
+// aceUserPrefix is the name prefix of the cluster-auth identities of platform users.
+const aceUserPrefix = "ace.user."
+
+// getImpersonationConfig is the identity the request is sent to the cluster as. A user with no
+// exchange rule and no cluster-auth Account keeps their name, but only the groups
+// passthroughGroups allows: their hub groups (system:masters, for one) mean nothing on the
+// cluster and must not grant anything there. A platform user whose Account is gone is refused.
+func (p *proxyHandler) getImpersonationConfig(req *http.Request) (restclient.ImpersonationConfig, error) {
 	user, _ := request.UserFrom(req.Context())
 	if p.clusterGateway.Spec.ProxyConfig != nil {
 		matched, ruleName, projected, err := ExchangeIdentity(&p.clusterGateway.Spec.ProxyConfig.Spec.ClientIdentityExchanger, user, p.parentName)
@@ -352,7 +368,7 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.Impe
 		}
 		if matched {
 			klog.Infof("identity exchanged with rule `%s` in the proxy config from cluster `%s`", ruleName, p.clusterGateway.Name)
-			return *projected
+			return *projected, nil
 		}
 	}
 	matched, ruleName, projected, err := ExchangeIdentity(&GlobalClusterGatewayProxyConfiguration.Spec.ClientIdentityExchanger, user, p.parentName)
@@ -361,7 +377,7 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.Impe
 	}
 	if matched {
 		klog.Infof("identity exchanged with rule `%s` in the proxy config from global config", ruleName)
-		return *projected
+		return *projected, nil
 	}
 
 	isSA := strings.HasPrefix(user.GetName(), "system:serviceaccount:")
@@ -385,7 +401,8 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.Impe
 		saParts := strings.Split(user.GetName(), ":")
 		if len(saParts) == 4 && saParts[2] == config.ClusterAuthNamespace {
 			var accounts v1alpha1.AccountList
-			if err := singleton.GetClient().List(context.TODO(), &accounts, client.MatchingFields{ImpersonatorKey: saParts[3]}); err == nil && len(accounts.Items) == 1 {
+			err := singleton.GetClient().List(context.TODO(), &accounts, client.MatchingFields{ImpersonatorKey: saParts[3]})
+			if err == nil && len(accounts.Items) == 1 {
 				ac := accounts.Items[0]
 				extras := make(map[string][]string, len(ac.Spec.Extra))
 				for k, v := range ac.Spec.Extra {
@@ -406,12 +423,19 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.Impe
 					UserName: ac.Spec.Username,
 					Groups:   groups,
 					Extra:    extras,
+				}, nil
+			}
+			if strings.HasPrefix(saParts[3], aceUserPrefix) {
+				if err != nil {
+					klog.Errorf("failed to list the cluster-auth Accounts of service account %s: %v", saParts[3], err)
 				}
+				return restclient.ImpersonationConfig{}, fmt.Errorf("no cluster-auth Account for service account %s", saParts[3])
 			}
 		}
 	} else {
 		var ac v1alpha1.Account
-		if err := singleton.GetClient().Get(context.TODO(), client.ObjectKey{Name: user.GetName()}, &ac); err == nil {
+		err := singleton.GetClient().Get(context.TODO(), client.ObjectKey{Name: user.GetName()}, &ac)
+		if err == nil {
 			for k, v := range ac.Spec.Extra {
 				extras[k] = v
 			}
@@ -429,16 +453,40 @@ func (p *proxyHandler) getImpersonationConfig(req *http.Request) restclient.Impe
 				UserName: ac.Spec.Username,
 				Groups:   groups,
 				Extra:    extras,
+			}, nil
+		}
+		if strings.HasPrefix(user.GetName(), aceUserPrefix) {
+			if !apierrors.IsNotFound(err) {
+				klog.Errorf("failed to get the cluster-auth Account %s: %v", user.GetName(), err)
 			}
+			return restclient.ImpersonationConfig{}, fmt.Errorf("no cluster-auth Account for %s", user.GetName())
 		}
 	}
 
 	return restclient.ImpersonationConfig{
 		UID:      user.GetUID(),
 		UserName: user.GetName(),
-		Groups:   user.GetGroups(),
+		Groups:   passthroughGroups(user.GetName(), user.GetGroups()),
 		Extra:    extras,
+	}, nil
+}
+
+// passthroughGroups returns the subset of groups that is safe to send to a managed cluster for
+// the user name: system:authenticated and, if name is a service account, system:serviceaccounts
+// and system:serviceaccounts:<its namespace>. Every other group (system:masters,
+// kubeadm:cluster-admins, an identity provider's groups) only has meaning on the hub.
+func passthroughGroups(name string, groups []string) []string {
+	allowed := sets.New[string]("system:authenticated")
+	if parts := strings.Split(name, ":"); len(parts) == 4 && parts[0] == "system" && parts[1] == "serviceaccount" {
+		allowed.Insert("system:serviceaccounts", "system:serviceaccounts:"+parts[2])
 	}
+	var out []string
+	for _, g := range groups {
+		if allowed.Has(g) {
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 // NewClusterGatewayProxyRequestEscaper wrap the base http.Handler and escape
