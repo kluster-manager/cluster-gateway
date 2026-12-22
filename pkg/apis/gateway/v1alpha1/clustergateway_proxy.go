@@ -227,9 +227,13 @@ func newProxyResponseWriter(_writer http.ResponseWriter) *proxyResponseWriter {
 }
 
 func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Request) {
+	start := time.Now()
 	writer := newProxyResponseWriter(_writer)
+	var impersonated restclient.ImpersonationConfig
+	// deferred, so that a stream the client aborts is recorded too
 	defer func() {
 		p.finishFunc(writer.statusCode)
+		p.logAccess(request, impersonated, writer.statusCode, time.Since(start))
 	}()
 	cluster := p.clusterGateway
 	if cluster.Spec.Access.Credential == nil {
@@ -269,6 +273,7 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 		responsewriters.InternalError(writer, request, errors.Wrapf(err, "failed creating cluster proxy client %s", cluster.Name))
 		return
 	}
+	impersonated = cfg.Impersonate
 	proxy := apiproxy.NewUpgradeAwareHandler(
 		&url.URL{
 			Scheme:   urlAddr.Scheme,
@@ -310,6 +315,8 @@ func (p *proxyHandler) ServeHTTP(_writer http.ResponseWriter, request *http.Requ
 	proxy.Transport = rt
 	proxy.FlushInterval = defaultFlushInterval
 	proxy.Responder = ErrorResponderFunc(func(w http.ResponseWriter, req *http.Request, err error) {
+		// the responder writes past writer, so record the status it is going to send
+		writer.statusCode = errorStatusCode(err)
 		p.responder.Error(err)
 	})
 	proxy.ServeHTTP(writer, newReq)
